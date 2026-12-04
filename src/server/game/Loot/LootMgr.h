@@ -231,6 +231,8 @@ public:
     [[nodiscard]] char const* GetName() const { return m_name; }
     [[nodiscard]] char const* GetEntryName() const { return m_entryName; }
     [[nodiscard]] bool IsRatesAllowed() const { return m_ratesAllowed; }
+
+    friend class LootTemplateCollectItemIdsTest;
 protected:
     uint32 LoadLootTable();
     void Clear();
@@ -271,8 +273,17 @@ public:
     // Read-only source discovery used by companion profession planning.
     [[nodiscard]] bool HasNonQuestItem(uint32 itemId, uint16 lootMode = 1,
                                       uint8 groupId = 0, uint8 depth = 0) const;
+    // Appends every item id this template can produce to itemIds without clearing it. Covers
+    // ungrouped and grouped entries and referenced templates, recursively; cycles are skipped.
+    // Items gated by conditions, loot mode or quests are included. No chance rolls: answers
+    // "what can this ever drop", not "what drops this time".
+    void CollectItemIds(std::set<uint32>& itemIds) const;
 
 private:
+    static void CollectItemIdsFromList(LootStoreItemList const& list, std::set<uint32>& itemIds,
+                                       std::set<LootTemplate const*>& visited);
+    void CollectItemIds(std::set<uint32>& itemIds, std::set<LootTemplate const*>& visited) const;
+
     LootStoreItemList Entries;                          // not grouped only
     LootGroups        Groups;                           // groups have own (optimised) processing, grouped entries go there
 
