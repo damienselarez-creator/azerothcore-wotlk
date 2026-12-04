@@ -16,6 +16,7 @@
  */
 
 #include "GameEventMgr.h"
+#include "GameEventCreatureSpawn.h"
 #include "BattlegroundMgr.h"
 #include "Chat.h"
 #include "DisableMgr.h"
@@ -36,6 +37,17 @@
 #include "WorldState.h"
 #include "WorldStatePackets.h"
 #include <chrono>
+#include <unordered_set>
+
+namespace
+{
+    std::unordered_set<ObjectGuid::LowType> eventCreatureSpawns;
+}
+
+bool IsGameEventCreatureSpawn(ObjectGuid::LowType spawnId)
+{
+    return eventCreatureSpawns.contains(spawnId);
+}
 
 GameEventMgr* GameEventMgr::instance()
 {
@@ -508,6 +520,7 @@ void GameEventMgr::LoadEventPrerequisiteData()
 
 void GameEventMgr::LoadEventCreatureData()
 {
+    eventCreatureSpawns.clear();
     LOG_INFO("server.loading", "Loading Game Event Creature Data...");
 
     uint32 oldMSTime = getMSTime();
@@ -547,6 +560,7 @@ void GameEventMgr::LoadEventCreatureData()
 
             GuidLowList& crelist = GameEventCreatureGuids[internal_event_id];
             crelist.push_back(guid);
+            eventCreatureSpawns.insert(guid);
 
             ++count;
         } while (result->NextRow());
