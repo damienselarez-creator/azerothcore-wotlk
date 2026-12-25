@@ -17,6 +17,8 @@
 
 #include "Group.h"
 #include "AreaDefines.h"
+#include "ArenaTeam.h"
+#include "ArenaTeamMgr.h"
 #include "Battleground.h"
 #include "BattlegroundMgr.h"
 #include "Config.h"
@@ -40,13 +42,51 @@
 #include "World.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
-#include "ArenaTeam.h"
-#include "ArenaTeamMgr.h"
+#include <algorithm>
+
+namespace
+{
+void SendGroupCancel(Player* player, std::string const& leaderName)
+{
+    WorldPacket data(SMSG_GROUP_CANCEL, leaderName.size() + 1);
+    data << leaderName;
+    player->SendDirectMessage(&data);
+}
+
+// Sends the packet to everybody in the roll, with the item slot at slotPos set to the one in the receiver's loot window
+void SendToRollers(WorldPacket& data, std::size_t slotPos, Roll const& roll)
+{
+    for (auto const& [playerGuid, vote] : roll.playerVote)
+    {
+        if (vote == NOT_VALID)
+            continue;
+
+        Player* player = ObjectAccessor::FindConnectedPlayer(playerGuid);
+        if (!player)
+            continue;
+
+        uint32 const slot = roll.GetSlotFor(playerGuid);
+        if (slot >= MAX_NR_LOOT_ITEMS)
+            continue;
+
+        data.put<uint32>(slotPos, slot);
+        player->SendDirectMessage(&data);
+    }
+}
+
+void NotifyRolledItemRemoved(Roll const& roll, Loot& loot)
+{
+    if (roll.itemSlot >= loot.items.size())
+        loot.NotifyQuestItemRemoved(roll.itemSlot - loot.items.size());
+    else
+        loot.NotifyItemRemoved(roll.itemSlot);
+}
+}
 
 Roll::Roll(ObjectGuid _guid, LootItem const& li, bool _lootedInRaid) : itemGUID(_guid), itemid(li.itemid),
     itemRandomPropId(li.randomPropertyId), itemRandomSuffix(li.randomSuffix), itemCount(li.count), lootedInRaid(_lootedInRaid),
     totalPlayersRolling(0), totalNeed(0), totalGreed(0), totalPass(0), itemSlot(0),
-    rollVoteMask(ROLL_ALL_TYPE_NO_DISENCHANT)
+    rollVoteMask(ROLL_ALL_TYPE_NO_DISENCHANT), _timeoutTimer(LOOT_ROLL_TIMEOUT)
 {
 }
 
@@ -56,12 +96,39 @@ Roll::~Roll()
 
 void Roll::setLoot(Loot* pLoot)
 {
+    lootedGUID = pLoot->sourceWorldObjectGUID;
     link(pLoot, this);
 }
 
 Loot* Roll::getLoot()
 {
     return getTarget();
+}
+
+uint32 Roll::GetSlotFor(ObjectGuid playerGuid) const
+{
+    Loot const* loot = getTarget();
+    return loot ? loot->GetSlotFor(itemSlot, playerGuid) : itemSlot;
+}
+
+bool Roll::IsVotePending(ObjectGuid playerGuid) const
+{
+    PlayerVote::const_iterator itr = playerVote.find(playerGuid);
+    return itr != playerVote.end() && itr->second == NOT_EMITED_YET;
+}
+
+bool Roll::IsVoteAllowed(ObjectGuid playerGuid, uint8 choice) const
+{
+    if (choice >= MAX_ROLL_TYPE)
+        return false;
+
+    if (!(rollVoteMask & (1 << choice)))
+        return false;
+
+    if (choice == ROLL_NEED && !CanPlayerNeed(playerGuid))
+        return false;
+
+    return true;
 }
 
 static void SendRollWonItemViaMail(Player* player, LootItem const* lootItem, uint32 itemId)
@@ -118,8 +185,8 @@ static bool ShouldMailRollWonItem(Group const* group, Roll const* roll, Inventor
 Group::Group() : m_leaderName(""), m_groupType(GROUPTYPE_NORMAL),
     m_dungeonDifficulty(DUNGEON_DIFFICULTY_NORMAL), m_raidDifficulty(RAID_DIFFICULTY_10MAN_NORMAL),
     m_bfGroup(nullptr), m_bgGroup(nullptr), m_lootMethod(FREE_FOR_ALL), m_lootThreshold(ITEM_QUALITY_UNCOMMON),
-    m_subGroupsCounts(nullptr), m_counter(0), m_maxEnchantingLevel(0), _difficultyChangePreventionTime(0),
-    _difficultyChangePreventionType(DIFFICULTY_PREVENTION_CHANGE_NONE)
+    m_subGroupsCounts(nullptr), m_counter(0), m_maxEnchantingLevel(0), LeaderOffline(false),
+    _difficultyChangePreventionTime(0), _difficultyChangePreventionType(DIFFICULTY_PREVENTION_CHANGE_NONE)
 {
     sScriptMgr->OnConstructGroup(this);
 }
@@ -155,6 +222,83 @@ Group::~Group()
 
     // Sub group counters clean up
     delete[] m_subGroupsCounts;
+}
+
+void Group::Update(uint32 diff)
+{
+    UpdateLootRolls(diff);
+
+    if (!LeaderOffline || (m_groupType != GROUPTYPE_NORMAL && m_groupType != GROUPTYPE_RAID))
+        return;
+
+    LeaderOfflineTimer.Update(diff);
+    if (LeaderOfflineTimer.Passed())
+    {
+        // ChangeLeader() stops the timer on success; with nobody online, keep the handover pending and retry
+        if (!SelectNewPartyOrRaidLeader())
+            LeaderOfflineTimer.Reset(10 * IN_MILLISECONDS);
+    }
+}
+
+bool Group::SelectNewPartyOrRaidLeader()
+{
+    Player* newLeader = nullptr;
+
+    // Attempt to give leadership to an assistant first
+    if (m_groupType == GROUPTYPE_RAID)
+    {
+        for (MemberSlot const& memberSlot : m_memberSlots)
+        {
+            if (memberSlot.guid != m_leaderGuid && (memberSlot.flags & MEMBER_FLAG_ASSISTANT))
+            {
+                if (Player* player = ObjectAccessor::FindConnectedPlayer(memberSlot.guid))
+                {
+                    newLeader = player;
+                    break;
+                }
+            }
+        }
+    }
+
+    // If there aren't assistants in raid, or if the group is not a raid, pick the first available member
+    if (!newLeader)
+    {
+        for (MemberSlot const& memberSlot : m_memberSlots)
+        {
+            if (memberSlot.guid == m_leaderGuid)
+                continue;
+
+            if (Player* player = ObjectAccessor::FindConnectedPlayer(memberSlot.guid))
+            {
+                newLeader = player;
+                break;
+            }
+        }
+    }
+
+    if (!newLeader)
+        return false;
+
+    ChangeLeader(newLeader->GetGUID());
+    SendUpdate();
+    return m_leaderGuid == newLeader->GetGUID();
+}
+
+void Group::StartLeaderOfflineTimer()
+{
+    uint32 const seconds = sWorld->getIntConfig(isRaidGroup() ? CONFIG_GROUP_LEADER_OFFLINE_TIMER_RAID
+        : CONFIG_GROUP_LEADER_OFFLINE_TIMER_PARTY);
+    // 0 disables the handover: the leader keeps lead while offline
+    if (!seconds)
+        return;
+
+    LeaderOffline = true;
+    LeaderOfflineTimer.Reset(seconds * IN_MILLISECONDS);
+}
+
+void Group::StopLeaderOfflineTimer()
+{
+    LeaderOffline = false;
 }
 
 bool Group::Create(Player* leader)
@@ -400,23 +544,35 @@ bool Group::AddLeaderInvite(Player* player)
     return true;
 }
 
-void Group::RemoveInvite(Player* player)
+void Group::RemoveInvite(Player* player, bool sendCancel /* = false */)
 {
     if (!player)
         return;
 
     m_invitees.erase(player);
 
-    // Clear pending invite from current group, Keep an invite from another group.
+    // Clear pending invite from current group, keep an invite from another group.
     if (player->GetGroupInvite() == this)
+    {
         player->SetGroupInvite(nullptr);
+
+        if (sendCancel && player->GetGUID() != m_leaderGuid)
+            SendGroupCancel(player, m_leaderName);
+    }
 }
 
-void Group::RemoveAllInvites()
+void Group::RemoveAllInvites(bool sendCancel /* = false */)
 {
     for (Player* invitee : m_invitees)
+    {
         if (invitee && invitee->GetGroupInvite() == this)
+        {
             invitee->SetGroupInvite(nullptr);
+
+            if (sendCancel && invitee->GetGUID() != m_leaderGuid)
+                SendGroupCancel(invitee, m_leaderName);
+        }
+    }
 
     m_invitees.clear();
 }
@@ -481,7 +637,12 @@ bool Group::AddMember(Player* player, uint8 roles /* = 0 */)
 
     // The inviting group keeps a raw Player* that would dangle once the player logs out
     if (Group* invitingGroup = player->GetGroupInvite())
-        invitingGroup->RemoveInvite(player);
+    {
+        if (invitingGroup != this && !invitingGroup->IsCreated())
+            player->UninviteFromGroup(true);
+        else
+            invitingGroup->RemoveInvite(player, true);
+    }
 
     if (player->GetGroup())
     {
@@ -539,6 +700,8 @@ bool Group::AddMember(Player* player, uint8 roles /* = 0 */)
             Player::ResetInstances(player->GetGUID(), INSTANCE_RESET_GROUP_JOIN, false);
         }
 
+        // the other members may still hold this player's auras from an earlier group
+        player->ResendPartyAuras();
         player->SetGroupUpdateFlag(GROUP_UPDATE_FULL);
         UpdatePlayerOutOfRange(player);
 
@@ -696,11 +859,19 @@ bool Group::RemoveMember(ObjectGuid guid, RemoveMethod const& method /*= GROUP_R
                     player->GetSession()->SendPacket(&data);
                 }
 
-                // Do we really need to send this opcode?
-                data.Initialize(SMSG_GROUP_LIST, 1 + 1 + 1 + 1 + 8 + 4 + 4 + 8);
-                data << uint8(0x10) << uint8(0) << uint8(0) << uint8(0);
-                data << m_guid << uint32(m_counter) << uint32(0) << uint64(0);
-                player->GetSession()->SendPacket(&data);
+                // The player may still be in a group: the battleground or battlefield raid when removed from the
+                // original group, or the original group when removed from the raid. Send it instead of an empty
+                // list, which would clear that group on the client
+                if (Group* group = player->GetGroup())
+                    group->SendUpdateToPlayer(player->GetGUID());
+                else
+                {
+                    // Do we really need to send this opcode?
+                    data.Initialize(SMSG_GROUP_LIST, 1 + 1 + 1 + 1 + 8 + 4 + 4 + 8);
+                    data << uint8(0x10) << uint8(0) << uint8(0) << uint8(0);
+                    data << m_guid << uint32(m_counter) << uint32(0) << uint64(0);
+                    player->GetSession()->SendPacket(&data);
+                }
             }
         }
 
@@ -828,6 +999,7 @@ void Group::ChangeLeader(ObjectGuid newLeaderGuid)
         oldLeader->RemovePlayerFlag(PLAYER_FLAGS_GROUP_LEADER);
 
     newLeader->SetPlayerFlag(PLAYER_FLAGS_GROUP_LEADER);
+    StopLeaderOfflineTimer();
     ObjectGuid const oldLeaderGuid = m_leaderGuid;
     m_leaderGuid = newLeader->GetGUID();
     m_leaderName = newLeader->GetName();
@@ -913,7 +1085,7 @@ void Group::ForcedDisband(bool hideDestroy /* = false */)
     RollId.clear();
     m_memberSlots.clear();
 
-    RemoveAllInvites();
+    RemoveAllInvites(true);
 
     if (!isBGGroup() && !isBFGroup())
     {
@@ -955,26 +1127,10 @@ void Group::Disband(bool hideDestroy /* = false */)
 
 void Group::SendLootStartRoll(uint32 CountDown, uint32 mapid, Roll const& r)
 {
-    WorldPacket data(SMSG_LOOT_START_ROLL, (8 + 4 + 4 + 4 + 4 + 4 + 4 + 1));
-    data << r.itemGUID;                                     // guid of rolled item
-    data << uint32(mapid);                                  // 3.3.3 mapid
-    data << uint32(r.itemSlot);                             // itemslot
-    data << uint32(r.itemid);                               // the itemEntryId for the item that shall be rolled for
-    data << uint32(r.itemRandomSuffix);                     // randomSuffix
-    data << uint32(r.itemRandomPropId);                     // item random property ID
-    data << uint32(r.itemCount);                            // items in stack
-    data << uint32(CountDown);                              // the countdown time to choose "need" or "greed"
-    data << uint8(r.rollVoteMask);                          // roll type mask
-
-    for (Roll::PlayerVote::const_iterator itr = r.playerVote.begin(); itr != r.playerVote.end(); ++itr)
-    {
-        Player* p = ObjectAccessor::FindConnectedPlayer(itr->first);
-        if (!p)
-            continue;
-
-        if (itr->second == NOT_EMITED_YET)
-            p->SendDirectMessage(&data);
-    }
+    for (auto const& [playerGuid, vote] : r.playerVote)
+        if (vote == NOT_EMITED_YET)
+            SendLootStartRollToPlayer(CountDown, mapid, ObjectAccessor::FindConnectedPlayer(playerGuid),
+                                      r.CanPlayerNeed(playerGuid), r);
 }
 
 void Group::SendPendingRollsToPlayer(Player* player, Map* map)
@@ -988,36 +1144,11 @@ void Group::SendPendingRollsToPlayer(Player* player, Map* map)
         if (itr->second != NOT_EMITED_YET)
             continue;
 
-        Loot* loot = roll->getLoot();
-        if (!loot)
+        if (!roll->isValid())
             continue;
 
-        // Get remaining time from the loot source object
-        uint32 remainingTime = 60000;
-        WorldObject* lootedObject = nullptr;
-        if (GameObject* go = loot->sourceGameObject)
-        {
-            remainingTime = go->m_groupLootTimer;
-            lootedObject = go;
-        }
-        else if (!loot->sourceWorldObjectGUID.IsEmpty())
-        {
-            if (Creature* creature = map->GetCreature(loot->sourceWorldObjectGUID))
-            {
-                remainingTime = creature->m_groupLootTimer;
-                lootedObject = creature;
-            }
-        }
-
-        bool canNeed = true;
-        if (GetLootMethod() == NEED_BEFORE_GREED)
-        {
-            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(roll->itemid);
-            if (proto && lootedObject)
-                canNeed = (player->CanRollForItemInLFG(proto, lootedObject) == EQUIP_ERR_OK);
-        }
-
-        SendLootStartRollToPlayer(remainingTime, map->GetId(), player, canNeed, *roll);
+        SendLootStartRollToPlayer(roll->GetTimeLeft(), map->GetId(), player,
+                                  roll->CanPlayerNeed(player->GetGUID()), *roll);
     }
 }
 
@@ -1027,9 +1158,9 @@ void Group::SendLootStartRollToPlayer(uint32 countDown, uint32 mapId, Player* p,
         return;
 
     WorldPacket data(SMSG_LOOT_START_ROLL, (8 + 4 + 4 + 4 + 4 + 4 + 4 + 1));
-    data << r.itemGUID;                                     // guid of rolled item
+    data << r.lootedGUID;                                   // guid of the looted object
     data << uint32(mapId);                                  // 3.3.3 mapid
-    data << uint32(r.itemSlot);                             // itemslot
+    data << uint32(r.GetSlotFor(p->GetGUID()));             // itemslot
     data << uint32(r.itemid);                               // the itemEntryId for the item that shall be rolled for
     data << uint32(r.itemRandomSuffix);                     // randomSuffix
     data << uint32(r.itemRandomPropId);                     // item random property ID
@@ -1046,8 +1177,9 @@ void Group::SendLootStartRollToPlayer(uint32 countDown, uint32 mapId, Player* p,
 void Group::SendLootRoll(ObjectGuid sourceGuid, ObjectGuid targetGuid, uint8 rollNumber, uint8 rollType, Roll const& roll, bool autoPass)
 {
     WorldPacket data(SMSG_LOOT_ROLL, (8 + 4 + 8 + 4 + 4 + 4 + 1 + 1 + 1));
-    data << sourceGuid;                                     // guid of the item rolled
-    data << uint32(roll.itemSlot);                          // slot
+    data << sourceGuid;                                     // guid of the looted object
+    std::size_t const slotPos = data.wpos();
+    data << uint32(0);                                      // slot, set for each receiver
     data << targetGuid;
     data << uint32(roll.itemid);                            // the itemEntryId for the item that shall be rolled for
     data << uint32(roll.itemRandomSuffix);                  // randomSuffix
@@ -1056,22 +1188,15 @@ void Group::SendLootRoll(ObjectGuid sourceGuid, ObjectGuid targetGuid, uint8 rol
     data << uint8(rollType);                                // 0: "Need for: [item name]" 0: "You have selected need for [item name] 1: need roll 2: greed roll
     data << uint8(autoPass);                                // 1: "You automatically passed on: %s because you cannot loot that item."
 
-    for (Roll::PlayerVote::const_iterator itr = roll.playerVote.begin(); itr != roll.playerVote.end(); ++itr)
-    {
-        Player* p = ObjectAccessor::FindConnectedPlayer(itr->first);
-        if (!p)
-            continue;
-
-        if (itr->second != NOT_VALID)
-            p->SendDirectMessage(&data);
-    }
+    SendToRollers(data, slotPos, roll);
 }
 
 void Group::SendLootRollWon(ObjectGuid sourceGuid, ObjectGuid targetGuid, uint8 rollNumber, uint8 rollType, Roll const& roll)
 {
     WorldPacket data(SMSG_LOOT_ROLL_WON, (8 + 4 + 4 + 4 + 4 + 8 + 1 + 1));
-    data << sourceGuid;                                     // guid of the item rolled
-    data << uint32(roll.itemSlot);                          // slot
+    data << sourceGuid;                                     // guid of the looted object
+    std::size_t const slotPos = data.wpos();
+    data << uint32(0);                                      // slot, set for each receiver
     data << uint32(roll.itemid);                            // the itemEntryId for the item that shall be rolled for
     data << uint32(roll.itemRandomSuffix);                  // randomSuffix
     data << uint32(roll.itemRandomPropId);                  // Item random property
@@ -1079,35 +1204,20 @@ void Group::SendLootRollWon(ObjectGuid sourceGuid, ObjectGuid targetGuid, uint8 
     data << uint8(rollNumber);                              // rollnumber realted to SMSG_LOOT_ROLL
     data << uint8(rollType);                                // rollType related to SMSG_LOOT_ROLL
 
-    for (Roll::PlayerVote::const_iterator itr = roll.playerVote.begin(); itr != roll.playerVote.end(); ++itr)
-    {
-        Player* p = ObjectAccessor::FindConnectedPlayer(itr->first);
-        if (!p)
-            continue;
-
-        if (itr->second != NOT_VALID)
-            p->SendDirectMessage(&data);
-    }
+    SendToRollers(data, slotPos, roll);
 }
 
 void Group::SendLootAllPassed(Roll const& roll)
 {
     WorldPacket data(SMSG_LOOT_ALL_PASSED, (8 + 4 + 4 + 4 + 4));
-    data << roll.itemGUID;                                     // Guid of the item rolled
-    data << uint32(roll.itemSlot);                             // Item loot slot
+    data << roll.lootedGUID;                                   // Guid of the looted object
+    std::size_t const slotPos = data.wpos();
+    data << uint32(0);                                         // Item loot slot, set for each receiver
     data << uint32(roll.itemid);                               // The itemEntryId for the item that shall be rolled for
     data << uint32(roll.itemRandomPropId);                     // Item random property ID
     data << uint32(roll.itemRandomSuffix);                     // Item random suffix ID
 
-    for (Roll::PlayerVote::const_iterator itr = roll.playerVote.begin(); itr != roll.playerVote.end(); ++itr)
-    {
-        Player* player = ObjectAccessor::FindConnectedPlayer(itr->first);
-        if (!player)
-            continue;
-
-        if (itr->second != NOT_VALID)
-            player->SendDirectMessage(&data);
-    }
+    SendToRollers(data, slotPos, roll);
 }
 
 // notify group members which player is the allowed looter for the given creature
@@ -1131,8 +1241,12 @@ void Group::SendLooter(Creature* creature, Player* groupLooter)
     BroadcastPacket(&data, false);
 }
 
-bool CanRollOnItem(LootItem const& item, Player const* player, Loot* loot)
+bool CanRollOnItem(LootItem const& item, Player const* player, Loot* loot, uint32 itemSlot)
 {
+    // The client has no loot window slot for it
+    if (loot->GetSlotFor(itemSlot, player->GetGUID()) >= MAX_NR_LOOT_ITEMS)
+        return false;
+
     // Players can't roll on unique items if they already reached the maximum quantity of that item
     ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.itemid);
     if (!proto)
@@ -1148,6 +1262,43 @@ bool CanRollOnItem(LootItem const& item, Player const* player, Loot* loot)
     return true;
 }
 
+void Group::StartLootRoll(Roll* roll, LootItem& item, WorldObject* lootedObject)
+{
+    for (auto const& [playerGuid, vote] : roll->playerVote)
+    {
+        if (vote != PASS)
+            continue;
+
+        // Not an automatic pass for a player who can loot the item, but has "Pass on Loot" enabled
+        if (Player* player = ObjectAccessor::FindPlayer(playerGuid))
+            SendLootRoll(roll->lootedGUID, playerGuid, 128, ROLL_PASS, *roll,
+                         !CanRollOnItem(item, player, roll->getLoot(), roll->itemSlot));
+    }
+
+    if (roll->totalPass == roll->totalPlayersRolling)
+    {
+        // Nobody rolls, so everyone allowed to loot the item can take it now, a player who comes back later included
+        SendLootAllPassed(*roll);
+        delete roll;
+        return;
+    }
+
+    item.is_blocked = true;
+    SendLootStartRoll(LOOT_ROLL_TIMEOUT, lootedObject->GetMapId(), *roll);
+    RollId.push_back(roll);
+
+    if (Creature* creature = lootedObject->ToCreature())
+    {
+        creature->m_groupLootTimer = LOOT_ROLL_TIMEOUT;
+        creature->lootingGroupLowGUID = GetGUID().GetCounter();
+    }
+    else if (GameObject* go = lootedObject->ToGameObject())
+    {
+        go->m_groupLootTimer = LOOT_ROLL_TIMEOUT;
+        go->lootingGroupLowGUID = GetGUID().GetCounter();
+    }
+}
+
 void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 {
     std::vector<LootItem>::iterator i;
@@ -1156,7 +1307,7 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 
     for (i = loot->items.begin(); i != loot->items.end(); ++i, ++itemSlot)
     {
-        if (i->freeforall)
+        if (i->freeforall || i->is_looted)
             continue;
 
         item = sObjectMgr->GetItemTemplate(i->itemid);
@@ -1186,12 +1337,14 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
                 {
                     r->totalPlayersRolling++;
 
-                    RollVote vote = member->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
-                    if (!CanRollOnItem(*i, member, loot))
+                    RollVote vote = NOT_EMITED_YET;
+                    if (member->GetPassOnGroupLoot() || !CanRollOnItem(*i, member, loot, itemSlot))
                     {
                         vote = PASS;
                         ++r->totalPass;
                     }
+                    else if (!sScriptMgr->OnPlayerCanRollNeed(member, item, *i, pLootedObject))
+                        r->DisallowNeed(member->GetGUID());
 
                     r->playerVote[member->GetGUID()] = vote;
                 }
@@ -1204,41 +1357,7 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
                 if (item->DisenchantID && m_maxEnchantingLevel >= item->RequiredDisenchantSkill)
                     r->rollVoteMask |= ROLL_FLAG_TYPE_DISENCHANT;
 
-                loot->items[itemSlot].is_blocked = true;
-
-                // If there is any "auto pass", broadcast the pass now.
-                if (r->totalPass)
-                {
-                    for (Roll::PlayerVote::const_iterator itr = r->playerVote.begin(); itr != r->playerVote.end(); ++itr)
-                    {
-                        Player* p = ObjectAccessor::FindPlayer(itr->first);
-                        if (!p)
-                            continue;
-
-                        if (itr->second == PASS)
-                            SendLootRoll(newitemGUID, p->GetGUID(), 128, ROLL_PASS, *r, true);
-                    }
-                }
-
-                if (r->totalPass == r->totalPlayersRolling)
-                    delete r;
-                else
-                {
-                    SendLootStartRoll(60000, pLootedObject->GetMapId(), *r);
-
-                    RollId.push_back(r);
-
-                    if (Creature* creature = pLootedObject->ToCreature())
-                    {
-                        creature->m_groupLootTimer = 60000;
-                        creature->lootingGroupLowGUID = GetGUID().GetCounter();
-                    }
-                    else if (GameObject* go = pLootedObject->ToGameObject())
-                    {
-                        go->m_groupLootTimer = 60000;
-                        go->lootingGroupLowGUID = GetGUID().GetCounter();
-                    }
-                }
+                StartLootRoll(r, *i, pLootedObject);
             }
             else
                 delete r;
@@ -1249,7 +1368,7 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 
     for (i = loot->quest_items.begin(); i != loot->quest_items.end(); ++i, ++itemSlot)
     {
-        if (!i->follow_loot_rules)
+        if (!i->follow_loot_rules || i->is_looted)
             continue;
 
         item = sObjectMgr->GetItemTemplate(i->itemid);
@@ -1277,7 +1396,7 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
                 r->totalPlayersRolling++;
 
                 RollVote vote = NOT_EMITED_YET;
-                if (!CanRollOnItem(*i, member, loot))
+                if (!CanRollOnItem(*i, member, loot, itemSlot))
                 {
                     vote = PASS;
                     ++r->totalPass;
@@ -1291,22 +1410,7 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
             r->setLoot(loot);
             r->itemSlot = itemSlot;
 
-            loot->quest_items[itemSlot - loot->items.size()].is_blocked = true;
-
-            SendLootStartRoll(60000, pLootedObject->GetMapId(), *r);
-
-            RollId.push_back(r);
-
-            if (Creature* creature = pLootedObject->ToCreature())
-            {
-                creature->m_groupLootTimer = 60000;
-                creature->lootingGroupLowGUID = GetGUID().GetCounter();
-            }
-            else if (GameObject* go = pLootedObject->ToGameObject())
-            {
-                go->m_groupLootTimer = 60000;
-                go->lootingGroupLowGUID = GetGUID().GetCounter();
-            }
+            StartLootRoll(r, *i, pLootedObject);
         }
         else
             delete r;
@@ -1319,7 +1423,7 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
     uint8 itemSlot = 0;
     for (std::vector<LootItem>::iterator i = loot->items.begin(); i != loot->items.end(); ++i, ++itemSlot)
     {
-        if (i->freeforall)
+        if (i->freeforall || i->is_looted)
             continue;
 
         item = sObjectMgr->GetItemTemplate(i->itemid);
@@ -1344,12 +1448,15 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
                 {
                     r->totalPlayersRolling++;
 
-                    RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
-                    if (!CanRollOnItem(*i, playerToRoll, loot))
+                    RollVote vote = NOT_EMITED_YET;
+                    if (playerToRoll->GetPassOnGroupLoot() || !CanRollOnItem(*i, playerToRoll, loot, itemSlot))
                     {
                         vote = PASS;
-                        r->totalPass++; // Can't broadcast the pass now. need to wait until all rolling players are known
+                        ++r->totalPass;
                     }
+                    else if (playerToRoll->CanRollNeedForItem(item) != EQUIP_ERR_OK ||
+                             !sScriptMgr->OnPlayerCanRollNeed(playerToRoll, item, *i, lootedObject))
+                        r->DisallowNeed(playerToRoll->GetGUID());
 
                     r->playerVote[playerToRoll->GetGUID()] = vote;
                 }
@@ -1365,33 +1472,7 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
                 if (item->HasFlag2(ITEM_FLAG2_CAN_ONLY_ROLL_GREED))
                     r->rollVoteMask &= ~ROLL_FLAG_TYPE_NEED;
 
-                loot->items[itemSlot].is_blocked = true;
-
-                //Broadcast Pass and Send Rollstart
-                for (Roll::PlayerVote::const_iterator itr = r->playerVote.begin(); itr != r->playerVote.end(); ++itr)
-                {
-                    Player* p = ObjectAccessor::FindPlayer(itr->first);
-                    if (!p)
-                        continue;
-
-                    if (itr->second == PASS)
-                        SendLootRoll(newitemGUID, p->GetGUID(), 128, ROLL_PASS, *r);
-                    else
-                        SendLootStartRollToPlayer(60000, lootedObject->GetMapId(), p, p->CanRollForItemInLFG(item, lootedObject) == EQUIP_ERR_OK, *r);
-                }
-
-                RollId.push_back(r);
-
-                if (Creature* creature = lootedObject->ToCreature())
-                {
-                    creature->m_groupLootTimer = 60000;
-                    creature->lootingGroupLowGUID = GetGUID().GetCounter();
-                }
-                else if (GameObject* go = lootedObject->ToGameObject())
-                {
-                    go->m_groupLootTimer = 60000;
-                    go->lootingGroupLowGUID = GetGUID().GetCounter();
-                }
+                StartLootRoll(r, *i, lootedObject);
             }
             else
                 delete r;
@@ -1402,7 +1483,7 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
 
     for (std::vector<LootItem>::iterator i = loot->quest_items.begin(); i != loot->quest_items.end(); ++i, ++itemSlot)
     {
-        if (!i->follow_loot_rules)
+        if (!i->follow_loot_rules || i->is_looted)
             continue;
 
         item = sObjectMgr->GetItemTemplate(i->itemid);
@@ -1419,12 +1500,14 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
             {
                 r->totalPlayersRolling++;
 
-                RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
-                if (!CanRollOnItem(*i, playerToRoll, loot))
+                RollVote vote = NOT_EMITED_YET;
+                if (playerToRoll->GetPassOnGroupLoot() || !CanRollOnItem(*i, playerToRoll, loot, itemSlot))
                 {
                     vote = PASS;
-                    r->totalPass++; // Can't broadcast the pass now. need to wait until all rolling players are known
+                    ++r->totalPass;
                 }
+                else if (playerToRoll->CanRollNeedForItem(item) != EQUIP_ERR_OK)
+                    r->DisallowNeed(playerToRoll->GetGUID());
 
                 r->playerVote[playerToRoll->GetGUID()] = vote;
             }
@@ -1435,37 +1518,22 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
             r->setLoot(loot);
             r->itemSlot = itemSlot;
 
-            loot->quest_items[itemSlot - loot->items.size()].is_blocked = true;
-
-            //Broadcast Pass and Send Rollstart
-            for (Roll::PlayerVote::const_iterator itr = r->playerVote.begin(); itr != r->playerVote.end(); ++itr)
-            {
-                Player* p = ObjectAccessor::FindPlayer(itr->first);
-                if (!p)
-                    continue;
-
-                if (itr->second == PASS)
-                    SendLootRoll(newitemGUID, p->GetGUID(), 128, ROLL_PASS, *r);
-                else
-                    SendLootStartRollToPlayer(60000, lootedObject->GetMapId(), p, p->CanRollForItemInLFG(item, lootedObject) == EQUIP_ERR_OK, *r);
-            }
-
-            RollId.push_back(r);
-
-            if (Creature* creature = lootedObject->ToCreature())
-            {
-                creature->m_groupLootTimer = 60000;
-                creature->lootingGroupLowGUID = GetGUID().GetCounter();
-            }
-            else if (GameObject* go = lootedObject->ToGameObject())
-            {
-                go->m_groupLootTimer = 60000;
-                go->lootingGroupLowGUID = GetGUID().GetCounter();
-            }
+            StartLootRoll(r, *i, lootedObject);
         }
         else
             delete r;
     }
+}
+
+bool Group::IsMasterLootCandidate(Player const* player, WorldObject const* lootSource) const
+{
+    if (!player || !lootSource || !player->IsInWorld() || player->GetGroup() != this)
+        return false;
+
+    if (player->IsAtLootRewardDistance(lootSource))
+        return true;
+
+    return !lootSource->GetAllowedLooters().empty() && lootSource->HasAllowedLooter(player->GetGUID());
 }
 
 void Group::MasterLoot(Loot* loot, WorldObject* pLootedObject)
@@ -1489,23 +1557,11 @@ void Group::MasterLoot(Loot* loot, WorldObject* pLootedObject)
     }
 
     std::vector<Player*> looters;
-    bool hasAllowedLooters = !pLootedObject->GetAllowedLooters().empty();
     for (GroupReference* itr = GetFirstMember(); itr != nullptr; itr = itr->next())
     {
         Player* looter = itr->GetSource();
-        if (!looter->IsInWorld())
-        {
-            continue;
-        }
-
-        bool canLoot = looter->IsAtLootRewardDistance(pLootedObject);
-        if (!canLoot && hasAllowedLooters)
-            canLoot = pLootedObject->HasAllowedLooter(looter->GetGUID());
-
-        if (canLoot)
-        {
+        if (IsMasterLootCandidate(looter, pLootedObject))
             looters.push_back(looter);
-        }
     }
 
     WorldPacket data(SMSG_LOOT_MASTER_LIST, 1 + looters.size() * (1 + 8));
@@ -1522,54 +1578,90 @@ void Group::MasterLoot(Loot* loot, WorldObject* pLootedObject)
     }
 }
 
-bool Group::CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choice)
+bool Group::CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choice, Optional<uint32> itemSlot)
 {
-    Rolls::iterator rollI = GetRoll(Guid);
+    Rolls::iterator rollI = GetRoll(Guid, playerGUID, itemSlot);
     if (rollI == RollId.end())
         return false;
+
     Roll* roll = *rollI;
 
     Roll::PlayerVote::iterator itr = roll->playerVote.find(playerGUID);
     // this condition means that player joins to the party after roll begins
-    // Xinef: if choice == MAX_ROLL_TYPE, player was removed from the map in removefromgroup
-    // Xinef: itr can be invalid as it is not used below
-    if (Choice < MAX_ROLL_TYPE && itr == roll->playerVote.end())
+    if (itr == roll->playerVote.end() || itr->second != NOT_EMITED_YET)
         return false;
 
-    if (roll->getLoot())
-        if (roll->getLoot()->items.empty())
-            return false;
+    if (!roll->IsVoteAllowed(playerGUID, Choice))
+        return false;
+
+    if (Loot* loot = roll->getLoot(); loot && loot->items.empty() && loot->quest_items.empty())
+        return false;
 
     switch (Choice)
     {
         case ROLL_PASS:                                     // Player choose pass
-            SendLootRoll(ObjectGuid::Empty, playerGUID, 128, ROLL_PASS, *roll);
+            SendLootRoll(roll->lootedGUID, playerGUID, 128, ROLL_PASS, *roll);
             ++roll->totalPass;
             itr->second = PASS;
             break;
         case ROLL_NEED:                                     // player choose Need
-            SendLootRoll(ObjectGuid::Empty, playerGUID, 0, 0, *roll);
+            SendLootRoll(roll->lootedGUID, playerGUID, 0, 0, *roll);
             ++roll->totalNeed;
             itr->second = NEED;
             break;
         case ROLL_GREED:                                    // player choose Greed
-            SendLootRoll(ObjectGuid::Empty, playerGUID, 128, ROLL_GREED, *roll);
+            SendLootRoll(roll->lootedGUID, playerGUID, 128, ROLL_GREED, *roll);
             ++roll->totalGreed;
             itr->second = GREED;
             break;
         case ROLL_DISENCHANT:                               // player choose Disenchant
-            SendLootRoll(ObjectGuid::Empty, playerGUID, 128, ROLL_DISENCHANT, *roll);
+            SendLootRoll(roll->lootedGUID, playerGUID, 128, ROLL_DISENCHANT, *roll);
             ++roll->totalGreed;
             itr->second = DISENCHANT;
             break;
     }
 
     if (roll->totalPass + roll->totalNeed + roll->totalGreed >= roll->totalPlayersRolling)
-    {
         CountTheRoll(rollI);
-        return true;
+
+    return true;
+}
+
+void Group::FinishRollOnTimeout(Rolls::iterator itr)
+{
+    Roll* roll = *itr;
+    if (roll->isValid())
+    {
+        for (auto& [playerGuid, vote] : roll->playerVote)
+        {
+            if (vote != NOT_EMITED_YET)
+                continue;
+
+            vote = PASS;
+            ++roll->totalPass;
+            SendLootRoll(roll->lootedGUID, playerGuid, 128, ROLL_PASS, *roll);
+        }
     }
-    return false;
+
+    CountTheRoll(itr);
+}
+
+void Group::UpdateLootRolls(uint32 diff)
+{
+    // Tick in its own pass: the settle loop below restarts after each erase and would tick some rolls twice
+    for (Roll* roll : RollId)
+        roll->UpdateTimeout(diff);
+
+    for (Rolls::iterator itr = RollId.begin(); itr != RollId.end();)
+    {
+        if (!(*itr)->isValid() || (*itr)->IsTimedOut())
+        {
+            FinishRollOnTimeout(itr);
+            itr = RollId.begin();
+        }
+        else
+            ++itr;
+    }
 }
 
 //called when roll timer expires
@@ -1579,18 +1671,22 @@ void Group::EndRoll(Loot* pLoot)
     {
         if ((*itr)->getLoot() == pLoot)
         {
-            Roll* roll = *itr;
-            for (auto& [playerGuid, vote] : roll->playerVote)
-            {
-                if (vote != NOT_EMITED_YET)
-                    continue;
+            FinishRollOnTimeout(itr);
+            itr = RollId.begin();
+        }
+        else
+            ++itr;
+    }
+}
 
-                vote = PASS;
-                ++roll->totalPass;
-                SendLootRoll(roll->itemGUID, playerGuid, 128, ROLL_PASS, *roll);
-            }
-
-            CountTheRoll(itr);
+void Group::EndRoll(ObjectGuid lootSourceGuid)
+{
+    for (Rolls::iterator itr = RollId.begin(); itr != RollId.end();)
+    {
+        Loot* loot = (*itr)->getLoot();
+        if (!loot || loot->sourceWorldObjectGUID == lootSourceGuid)
+        {
+            FinishRollOnTimeout(itr);
             itr = RollId.begin();
         }
         else
@@ -1622,8 +1718,13 @@ void Group::RemovePlayerFromRolls(ObjectGuid guid)
 
         roll->playerVote.erase(itr2);
 
-        if (CountRollVote(guid, roll->itemGUID, MAX_ROLL_TYPE))
+        Loot* loot = roll->getLoot();
+        bool const hasItems = loot && (!loot->items.empty() || !loot->quest_items.empty());
+        if (!loot || (hasItems && roll->totalPass + roll->totalNeed + roll->totalGreed >= roll->totalPlayersRolling))
+        {
+            CountTheRoll(it);
             it = RollId.begin();
+        }
         else
             ++it;
     }
@@ -1661,7 +1762,7 @@ void Group::CountTheRoll(Rolls::iterator rollI)
                 }
 
                 uint8 randomN = urand(1, 100);
-                SendLootRoll(ObjectGuid::Empty, itr->first, randomN, ROLL_NEED, *roll);
+                SendLootRoll(roll->lootedGUID, itr->first, randomN, ROLL_NEED, *roll);
                 if (maxresul < randomN)
                 {
                     maxguid  = itr->first;
@@ -1671,7 +1772,7 @@ void Group::CountTheRoll(Rolls::iterator rollI)
 
             if (maxguid) // pussywizard: added condition
             {
-                SendLootRollWon(roll->itemGUID, maxguid, maxresul, ROLL_NEED, *roll);
+                SendLootRollWon(roll->lootedGUID, maxguid, maxresul, ROLL_NEED, *roll);
                 player = ObjectAccessor::FindPlayer(maxguid);
 
                 if (player)
@@ -1684,8 +1785,8 @@ void Group::CountTheRoll(Rolls::iterator rollI)
                     if (msg == EQUIP_ERR_OK)
                     {
                         item->is_looted = true;
-                        roll->getLoot()->NotifyItemRemoved(roll->itemSlot);
-                        roll->getLoot()->unlootedCount--;
+                        NotifyRolledItemRemoved(*roll, *roll->getLoot());
+                        roll->getLoot()->LowerUnlootedCount(*item);
                         AllowedLooterSet looters = item->GetAllowedLooters();
                         Item* _item = player->StoreNewItem(dest, roll->itemid, true, item->randomPropertyId, looters);
                         if (_item)
@@ -1697,8 +1798,8 @@ void Group::CountTheRoll(Rolls::iterator rollI)
                         if (ShouldMailRollWonItem(this, roll, msg))
                         {
                             item->is_looted = true;
-                            roll->getLoot()->NotifyItemRemoved(roll->itemSlot);
-                            roll->getLoot()->unlootedCount--;
+                            NotifyRolledItemRemoved(*roll, *roll->getLoot());
+                            roll->getLoot()->LowerUnlootedCount(*item);
                             player->SendEquipError(msg, nullptr, nullptr, roll->itemid);
                             SendRollWonItemViaMail(player, item, roll->itemid);
                         }
@@ -1738,7 +1839,7 @@ void Group::CountTheRoll(Rolls::iterator rollI)
                 }
 
                 uint8 randomN = urand(1, 100);
-                SendLootRoll(ObjectGuid::Empty, itr->first, randomN, itr->second, *roll);
+                SendLootRoll(roll->lootedGUID, itr->first, randomN, itr->second, *roll);
                 if (maxresul < randomN)
                 {
                     maxguid  = itr->first;
@@ -1749,7 +1850,7 @@ void Group::CountTheRoll(Rolls::iterator rollI)
 
             if (maxguid) // pussywizard: added condition
             {
-                SendLootRollWon(roll->itemGUID, maxguid, maxresul, rollvote, *roll);
+                SendLootRollWon(roll->lootedGUID, maxguid, maxresul, rollvote, *roll);
                 player = ObjectAccessor::FindPlayer(maxguid);
 
                 if (player)
@@ -1765,8 +1866,8 @@ void Group::CountTheRoll(Rolls::iterator rollI)
                         if (msg == EQUIP_ERR_OK)
                         {
                             item->is_looted = true;
-                            roll->getLoot()->NotifyItemRemoved(roll->itemSlot);
-                            roll->getLoot()->unlootedCount--;
+                            NotifyRolledItemRemoved(*roll, *roll->getLoot());
+                            roll->getLoot()->LowerUnlootedCount(*item);
                             AllowedLooterSet looters = item->GetAllowedLooters();
                             Item* _item = player->StoreNewItem(dest, roll->itemid, true, item->randomPropertyId, looters);
                             if (_item)
@@ -1778,8 +1879,8 @@ void Group::CountTheRoll(Rolls::iterator rollI)
                             if (ShouldMailRollWonItem(this, roll, msg))
                             {
                                 item->is_looted = true;
-                                roll->getLoot()->NotifyItemRemoved(roll->itemSlot);
-                                roll->getLoot()->unlootedCount--;
+                                NotifyRolledItemRemoved(*roll, *roll->getLoot());
+                                roll->getLoot()->LowerUnlootedCount(*item);
                                 player->SendEquipError(msg, nullptr, nullptr, roll->itemid);
                                 SendRollWonItemViaMail(player, item, roll->itemid);
                             }
@@ -1794,8 +1895,8 @@ void Group::CountTheRoll(Rolls::iterator rollI)
                     else if (rollvote == DISENCHANT)
                     {
                         item->is_looted = true;
-                        roll->getLoot()->NotifyItemRemoved(roll->itemSlot);
-                        roll->getLoot()->unlootedCount--;
+                        NotifyRolledItemRemoved(*roll, *roll->getLoot());
+                        roll->getLoot()->LowerUnlootedCount(*item);
                         ItemTemplate const* pProto = sObjectMgr->GetItemTemplate(roll->itemid);
                         player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_CAST_SPELL, 13262); // Disenchant
 
@@ -1836,15 +1937,24 @@ void Group::CountTheRoll(Rolls::iterator rollI)
             item->is_blocked = false;
     }
 
-    if (Loot* loot = roll->getLoot(); loot && loot->isLooted() && loot->sourceGameObject)
+    Loot* loot = roll->getLoot();
+    if (loot)
+        loot->UncountUnlistedItem(roll->itemSlot,
+            m_lootMethod == MASTER_LOOT ? ObjectAccessor::FindPlayer(m_masterLooterGuid) : nullptr);
+
+    if (loot && loot->sourceGameObject)
     {
+        loot->CountItemsForGroup(this, loot->sourceGameObject);
+
         GameObjectTemplate const* goInfo = loot->sourceGameObject->GetGOInfo();
-        if (goInfo && goInfo->type == GAMEOBJECT_TYPE_CHEST)
+        if (loot->isLooted() && goInfo && goInfo->type == GAMEOBJECT_TYPE_CHEST)
         {
             // Deactivate chest if the last item was rolled in group
             loot->sourceGameObject->SetLootState(GO_JUST_DEACTIVATED);
         }
     }
+    else if (loot && loot->loot_type == LOOT_CORPSE && loot->isLooted())
+        loot->FinishedByRoll = true;
 
     RollId.erase(rollI);
     delete roll;
@@ -2080,7 +2190,10 @@ void Group::ChangeMembersGroup(ObjectGuid guid, uint8 group)
     if (Player* player = ObjectAccessor::FindConnectedPlayer(guid))
     {
         if (player->GetGroup() == this)
+        {
             player->GetGroupRef().setSubGroup(group);
+            player->UpdateGroupVisibility();
+        }
         else // If player is in BG raid, it is possible that he is also in normal raid - and that normal raid is stored in m_originalGroup reference
             player->GetOriginalGroupRef().setSubGroup(group);
     }
@@ -2359,6 +2472,14 @@ void Group::ResetInstances(uint8 method, bool isRaid, Player* leader)
     if (isBGGroup() || isBFGroup() || isLFGGroup())
         return;
 
+    // A summon pending into a reset copy can no longer be accepted, so close its popup now
+    auto cancelSummonsTo = [this](InstanceSave const* save)
+    {
+        for (GroupReference* itr = GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* member = itr->GetSource())
+                member->CancelSummonTo(save->GetMapId(), save->GetInstanceId());
+    };
+
     switch (method)
     {
         case INSTANCE_RESET_ALL:
@@ -2378,6 +2499,7 @@ void Group::ResetInstances(uint8 method, bool isRaid, Player* leader)
                     if (!map || map->ToInstanceMap()->Reset(method))
                     {
                         leader->SendResetInstanceSuccess(instanceSave->GetMapId());
+                        cancelSummonsTo(instanceSave);
                         toUnbind.push_back(instanceSave);
                     }
                     else
@@ -2406,6 +2528,7 @@ void Group::ResetInstances(uint8 method, bool isRaid, Player* leader)
                     if (!map || map->ToInstanceMap()->Reset(method))
                     {
                         leader->SendResetInstanceSuccess(instanceSave->GetMapId());
+                        cancelSummonsTo(instanceSave);
                         toUnbind.push_back(instanceSave);
                     }
                     else
@@ -2702,13 +2825,21 @@ bool Group::isRollLootActive() const
     return !RollId.empty();
 }
 
-Group::Rolls::iterator Group::GetRoll(ObjectGuid Guid)
+Group::Rolls::iterator Group::GetRoll(ObjectGuid Guid, ObjectGuid playerGUID, Optional<uint32> itemSlot)
 {
-    Rolls::iterator iter;
-    for (iter = RollId.begin(); iter != RollId.end(); ++iter)
-        if ((*iter)->itemGUID == Guid && (*iter)->isValid())
-            return iter;
-    return RollId.end();
+    return std::ranges::find_if(RollId, [&](Roll const* roll)
+    {
+        if (!roll->isValid())
+            return false;
+
+        if (roll->itemGUID == Guid)
+            return true;
+
+        if (roll->lootedGUID != Guid)
+            return false;
+
+        return itemSlot ? roll->GetSlotFor(playerGUID) == *itemSlot : roll->IsVotePending(playerGUID);
+    });
 }
 
 void Group::LinkMember(GroupReference* pRef)

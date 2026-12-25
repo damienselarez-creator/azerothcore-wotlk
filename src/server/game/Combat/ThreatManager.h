@@ -145,6 +145,8 @@ public:
 
     ///== AFFECT MY THREAT LIST ==
     void AddThreat(Unit* target, float amount, SpellInfo const* spell = nullptr, bool ignoreModifiers = false, bool ignoreRedirects = false);
+    // Applies the victim's own threat modifiers (SPELLMOD_THREAT and SPELL_AURA_MOD_THREAT)
+    static float ApplyThreatModifiers(float threat, Unit const* victim, SpellInfo const* spell);
     void ScaleThreat(Unit* target, float factor);
     // Modify target's threat by +percent%
     void ModifyThreatByPercent(Unit* target, int32 percent) { if (percent) ScaleThreat(target, 0.01f * float(100 + percent)); }
@@ -198,6 +200,7 @@ private:
 
     static const CompareThreatLessThan CompareThreat;
     static bool CompareReferencesLT(ThreatReference const* a, ThreatReference const* b, float aWeight);
+    // spell_threat multiplier and threat modifiers
     static float CalculateModifiedThreat(float threat, Unit const* victim, SpellInfo const* spell);
 
     void SendClearAllThreatToClients() const;
@@ -210,6 +213,7 @@ private:
 
     bool _needClientUpdate;
     uint32 _updateTimer;
+    bool _victimUpdatePending;
     std::unique_ptr<Heap> _sortedThreatList;
     std::unordered_map<ObjectGuid, ThreatReference*> _myThreatListEntries;
 
@@ -218,6 +222,8 @@ private:
     std::vector<ObjectGuid> _needsAIUpdate;
 
     void UpdateVictim();
+    void FlagVictimUpdateIfOvertaken();
+    void UpdateVictimIfChanged();
     ThreatReference const* ReselectVictim();
     ThreatReference const* _currentVictimRef;
     ThreatReference const* _fixateRef;

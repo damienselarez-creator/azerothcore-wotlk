@@ -26,13 +26,115 @@
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellMgr.h"
-#include "Totem.h"
+#include "TemporarySummon.h"
 #include "TotemPackets.h"
 #include "Vehicle.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <algorithm>
+#include <cmath>
 
-void WorldSession::HandleClientCastFlags(WorldPacket& recvPacket, uint8 castFlags, SpellCastTargets& targets)
+namespace
+{
+constexpr float MAX_PROJECTILE_OFFSET = 5.0f;
+constexpr float MAX_PROJECTILE_Z_OFFSET = 10.0f;
+
+bool HasTrajectoryTarget(SpellInfo const* spellInfo)
+{
+    if (!spellInfo)
+        return false;
+
+    for (SpellEffectInfo const& effect : spellInfo->GetEffects())
+    {
+        if (effect.IsEffect() &&
+            (effect.TargetA.GetTarget() == TARGET_DEST_TRAJ || effect.TargetB.GetTarget() == TARGET_DEST_TRAJ))
+            return true;
+    }
+
+    return false;
+}
+
+bool CanCancelAura(SpellInfo const* spellInfo)
+{
+    return !spellInfo->HasAttribute(SPELL_ATTR0_NO_AURA_CANCEL) &&
+        spellInfo->IsPositive() &&
+        !spellInfo->IsPassive();
+}
+
+// Stances allow every item; other forms only what their flags or the item's flag allow
+bool CanUseItemInShapeshiftForm(Player const* player, ItemTemplate const* proto)
+{
+    SpellShapeshiftFormEntry const* form = sSpellShapeshiftFormStore.LookupEntry(player->GetShapeshiftForm());
+    if (!form || (form->flags1 & (SHAPESHIFT_FLAG_STANCE | SHAPESHIFT_FLAG_CAN_USE_ITEMS)))
+        return true;
+
+    if ((form->flags1 & SHAPESHIFT_FLAG_CAN_USE_EQUIPPED_ITEMS) && proto->InventoryType != INVTYPE_NON_EQUIP)
+        return true;
+
+    return proto->HasFlag(ITEM_FLAG_USE_WHEN_SHAPESHIFTED);
+}
+
+// Ends the cast in the client without an error message. The client keeps every cast it sent pending, with its action
+// button lit, until the server answers it.
+void SendUnreportedCastFailure(Player* player, uint32 spellId, uint8 castCount)
+{
+    if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId))
+        Spell::SendCastResult(player, spellInfo, castCount, SPELL_FAILED_DONT_REPORT);
+}
+
+bool IsPointOnTrajectory(Position const& srcPos, Position const& dstPos, float elevation, float x, float y, float z)
+{
+    float const dx = dstPos.GetPositionX() - srcPos.GetPositionX();
+    float const dy = dstPos.GetPositionY() - srcPos.GetPositionY();
+    float const segLenSq = dx * dx + dy * dy;
+
+    float t = 0.0f;
+    float projX = srcPos.GetPositionX();
+    float projY = srcPos.GetPositionY();
+    if (segLenSq > 0.0f)
+    {
+        t = std::clamp(((x - srcPos.GetPositionX()) * dx + (y - srcPos.GetPositionY()) * dy) / segLenSq, 0.0f, 1.0f);
+        projX += t * dx;
+        projY += t * dy;
+    }
+
+    float const distFromSeg2dSq = (x - projX) * (x - projX) + (y - projY) * (y - projY);
+    if (distFromSeg2dSq > MAX_PROJECTILE_OFFSET * MAX_PROJECTILE_OFFSET)
+        return false;
+
+    float expectedZ = srcPos.GetPositionZ();
+    if (segLenSq > 0.0f)
+    {
+        float const dist2d = std::sqrt(segLenSq);
+        float const distAlong = t * dist2d;
+        float const dz = dstPos.GetPositionZ() - srcPos.GetPositionZ();
+        float const tanElev = std::tan(elevation);
+        float const b = std::isfinite(tanElev) ? std::clamp(tanElev, -100000.0f, 100000.0f) : 0.0f;
+        float const a = (dz - dist2d * b) / segLenSq;
+        if (a <= 0.0f)
+            expectedZ += distAlong * (a * distAlong + b);
+        else
+            expectedZ += t * dz;
+    }
+
+    return std::fabs(z - expectedZ) <= MAX_PROJECTILE_Z_OFFSET;
+}
+}
+
+void WorldSession::HandleEmbeddedMovement(WorldPacket& recvPacket)
+{
+    uint32 opcode = recvPacket.read<uint32>();
+    if (opcode != MSG_MOVE_STOP)
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    recvPacket.SetOpcode(MSG_MOVE_STOP);
+    HandleMovementOpcodes(recvPacket);
+}
+
+void WorldSession::HandleClientCastFlags(WorldPacket& recvPacket, uint8 castFlags, SpellCastTargets& targets, SpellInfo const* spellInfo)
 {
     // some spell cast packet including more data (for projectiles?)
     if (castFlags & 0x02)
@@ -42,16 +144,16 @@ void WorldSession::HandleClientCastFlags(WorldPacket& recvPacket, uint8 castFlag
         recvPacket >> elevation;
         recvPacket >> speed;
 
-        targets.SetElevation(elevation);
-        targets.SetSpeed(speed);
+        if (HasTrajectoryTarget(spellInfo) && SpellCastTargets::IsValidTrajectory(elevation, speed))
+        {
+            targets.SetElevation(elevation);
+            targets.SetSpeed(speed);
+        }
 
         uint8 hasMovementData;
         recvPacket >> hasMovementData;
         if (hasMovementData)
-        {
-            recvPacket.SetOpcode(recvPacket.read<uint32>());
-            HandleMovementOpcodes(recvPacket);
-        }
+            HandleEmbeddedMovement(recvPacket);
     }
 }
 
@@ -59,10 +161,6 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
 {
     /// @todo: add targets.read() check
     Player* pUser = _player;
-
-    // ignore for remote control state
-    if (pUser->m_mover != pUser)
-        return;
 
     uint8 bagIndex, slot, castFlags;
     uint8 castCount;                                       // next cast if exists (single or not)
@@ -72,6 +170,14 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
 
     recvPacket >> bagIndex >> slot >> castCount >> spellId >> itemGUID >> glyphIndex >> castFlags;
 
+    // ignore for remote control state
+    if (pUser->m_mover != pUser)
+    {
+        SendUnreportedCastFailure(pUser, spellId, castCount);
+        recvPacket.rfinish(); // prevent spam at ignore packet
+        return;
+    }
+
     if (glyphIndex >= MAX_GLYPH_SLOT_INDEX)
     {
         pUser->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, nullptr, nullptr);
@@ -79,9 +185,10 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
     }
 
     Item* pItem = pUser->GetUseableItemByPos(bagIndex, slot);
-    if (!pItem)
+    if (!pItem || pItem->GetGUID() != itemGUID)
     {
-        pUser->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, nullptr, nullptr);
+        // A queued use can find its item moved. The client ends the use only for an error that names the item
+        pUser->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, pUser->GetItemByGuid(itemGUID), nullptr);
         return;
     }
 
@@ -94,18 +201,6 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    // fail if we are cancelling pending request
-    if (!_player->SpellQueue.empty())
-    {
-        PendingSpellCastRequest& request = _player->SpellQueue.front(); // Peek at the first spell
-        if (request.cancelInProgress)
-        {
-            pUser->SendEquipError(EQUIP_ERR_NONE, pItem, nullptr);
-            recvPacket.rfinish(); // prevent spam at ignore packet
-            return;
-        }
-    }
-
     // try queue spell if it can't be executed right now
     if (!_player->CanExecutePendingSpellCastRequest(spellInfo, pItem->GetEntry()))
         if (_player->CanRequestSpellCast(spellInfo, pItem->GetEntry()))
@@ -115,19 +210,13 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
             _player->SpellQueue.emplace_back(
                 spellId,
                 spellInfo->GetCategory(),
+                castCount,
                 std::move(packetCopy), // Move ownership of copied packet
                 true, // itemCast
-                false,
                 pItem->GetEntry()
             );
             return;
         }
-
-    if (pItem->GetGUID() != itemGUID)
-    {
-        pUser->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, nullptr, nullptr);
-        return;
-    }
 
     LOG_DEBUG("network", "WORLD: CMSG_USE_ITEM packet, bagIndex: {}, slot: {}, castCount: {}, spellId: {}, Item: {}, glyphIndex: {}, data length = {}", bagIndex, slot, castCount, spellId, pItem->GetEntry(), glyphIndex, (uint32)recvPacket.size());
 
@@ -149,6 +238,12 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
     if (msg != EQUIP_ERR_OK)
     {
         pUser->SendEquipError(msg, pItem, nullptr);
+        return;
+    }
+
+    if (!CanUseItemInShapeshiftForm(pUser, proto))
+    {
+        Spell::SendCastResult(pUser, spellInfo, castCount, SPELL_FAILED_NO_ITEMS_WHILE_SHAPESHIFTED);
         return;
     }
 
@@ -191,9 +286,19 @@ void WorldSession::HandleUseItemOpcode(WorldPacket& recvPacket)
         }
     }
 
+    SpellInfo const* itemSpellInfo = nullptr;
+    for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+    {
+        if (proto->Spells[i].SpellTrigger == ITEM_SPELLTRIGGER_ON_USE && proto->Spells[i].SpellId > 0 && static_cast<uint32>(proto->Spells[i].SpellId) == spellId)
+        {
+            itemSpellInfo = spellInfo;
+            break;
+        }
+    }
+
     SpellCastTargets targets;
     targets.Read(recvPacket, pUser);
-    HandleClientCastFlags(recvPacket, castFlags, targets);
+    HandleClientCastFlags(recvPacket, castFlags, targets, itemSpellInfo);
 
     // Note: If script stop casting it must send appropriate data to client to prevent stuck item in gray state.
     if (!sScriptMgr->OnItemUse(pUser, pItem, targets))
@@ -335,6 +440,9 @@ void WorldSession::HandleGameObjectUseOpcode(WorldPacket& recvData)
 
     LOG_DEBUG("network", "WORLD: Recvd CMSG_GAMEOBJ_USE Message [{}]", guid.ToString());
 
+    if (!GetPlayer()->CanUseGameObjectNow())
+        return;
+
     if (GameObject* obj = GetPlayer()->GetMap()->GetGameObject(guid))
     {
         // despawned objects cannot be used (they are still visible and clickable for gamemasters)
@@ -348,6 +456,9 @@ void WorldSession::HandleGameObjectUseOpcode(WorldPacket& recvData)
         if (GetPlayer()->m_mover != GetPlayer())
             if (!(GetPlayer()->IsOnVehicle(GetPlayer()->m_mover) || GetPlayer()->IsMounted()) && !obj->GetGOInfo()->IsUsableMounted())
                 return;
+
+        if (!obj->CanBeUsedDirectlyBy(GetPlayer()))
+            return;
 
         obj->Use(GetPlayer());
     }
@@ -364,6 +475,9 @@ void WorldSession::HandleGameobjectReportUse(WorldPacket& recvPacket)
     if (_player->m_mover != _player)
         return;
 
+    if (!_player->CanUseGameObjectNow())
+        return;
+
     GameObject* go = GetPlayer()->GetMap()->GetGameObject(guid);
     if (!go)
         return;
@@ -372,11 +486,10 @@ void WorldSession::HandleGameobjectReportUse(WorldPacket& recvPacket)
     if (!go->isSpawned())
         return;
 
-    // Prevent use of GameObject if it is not selectable. Fixes hack.
-    if (go->HasGameObjectFlag(GO_FLAG_NOT_SELECTABLE))
+    if (!go->IsWithinDistInMap(_player, INTERACTION_DISTANCE))
         return;
 
-    if (!go->IsWithinDistInMap(_player, INTERACTION_DISTANCE))
+    if (!go->CanBeReportedUsedBy(_player))
         return;
 
     if (go->AI()->GossipHello(_player, true))
@@ -404,6 +517,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
     Unit* mover = _player->m_mover;
     if (mover != _player && mover->IsPlayer())
     {
+        SendUnreportedCastFailure(_player, spellId, castCount);
         recvPacket.rfinish(); // prevent spam at ignore packet
         return;
     }
@@ -417,21 +531,6 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    // fail if we are cancelling pending request
-    if (!_player->SpellQueue.empty())
-    {
-        PendingSpellCastRequest& request = _player->SpellQueue.front(); // Peek at the first spell
-        if (request.cancelInProgress)
-        {
-            Spell* spell = new Spell(_player, spellInfo, TRIGGERED_NONE);
-            spell->m_cast_count = castCount;
-            spell->SendCastResult(SPELL_FAILED_DONT_REPORT);
-            spell->finish(false);
-            recvPacket.rfinish(); // prevent spam at ignore packet
-            return;
-        }
-    }
-
     // try queue spell if it can't be executed right now
     if (!_player->CanExecutePendingSpellCastRequest(spellInfo))
     {
@@ -442,6 +541,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
             _player->SpellQueue.emplace_back(
                 spellId,
                 spellInfo->GetCategory(),
+                castCount,
                 std::move(packetCopy) // Move ownership of copied packet
             );
             return;
@@ -451,13 +551,13 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
     // client provided targets
     SpellCastTargets targets;
     targets.Read(recvPacket, mover);
-    HandleClientCastFlags(recvPacket, castFlags, targets);
+    HandleClientCastFlags(recvPacket, castFlags, targets, spellInfo);
 
     // not have spell in spellbook
     if (mover->IsPlayer())
     {
         // not have spell in spellbook or spell passive and not casted by client
-        if (!(spellInfo->Targets & TARGET_FLAG_GAMEOBJECT_ITEM) && (!mover->ToPlayer()->HasActiveSpell(spellId) || spellInfo->IsPassive()))
+        if (!mover->ToPlayer()->HasActiveSpell(spellId) || spellInfo->IsPassive())
         {
             bool allow = false;
 
@@ -481,7 +581,10 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
             */
 
             if (!allow)
+            {
+                SendUnreportedCastFailure(_player, spellId, castCount);
                 return;
+            }
         }
     }
     else
@@ -493,11 +596,21 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
                 if (seat->m_flags & VEHICLE_SEAT_FLAG_CAN_ATTACK || spellInfo->Effects[EFFECT_0].Effect == SPELL_EFFECT_OPEN_LOCK /*allow looting from vehicle, but only if player has required spell (all necessary opening spells are in playercreateinfo_spell)*/)
                     if ((mover->IsCreature() && !mover->ToCreature()->HasSpell(spellId)) || spellInfo->IsPassive()) // the creature can't cast that spell, check player instead
                     {
-                        if (!(spellInfo->Targets & TARGET_FLAG_GAMEOBJECT_ITEM) && (!_player->HasActiveSpell (spellId) || spellInfo->IsPassive()))
+                        if (!_player->HasActiveSpell(spellId) || spellInfo->IsPassive())
                         {
-                            //cheater? kick? ban?
-                            recvPacket.rfinish(); // prevent spam at ignore packet
-                            return;
+                            bool allow = false;
+
+                            if (GameObject* go = targets.GetGOTarget())
+                                if (go->GetSpellForLock(_player) == spellInfo)
+                                    allow = true;
+
+                            if (!allow)
+                            {
+                                //cheater? kick? ban?
+                                SendUnreportedCastFailure(_player, spellId, castCount);
+                                recvPacket.rfinish(); // prevent spam at ignore packet
+                                return;
+                            }
                         }
 
                         // at this point, player is a valid caster
@@ -509,6 +622,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
         if ((mover->IsCreature() && !mover->ToCreature()->HasSpell(spellId)) || spellInfo->IsPassive())
         {
             //cheater? kick? ban?
+            SendUnreportedCastFailure(_player, spellId, castCount);
             recvPacket.rfinish(); // prevent spam at ignore packet
             return;
         }
@@ -531,6 +645,7 @@ void WorldSession::HandleCastSpellOpcode(WorldPacket& recvPacket)
     // can't use our own spells when we're in possession of another unit,
     if (_player->isPossessing())
     {
+        SendUnreportedCastFailure(_player, oldSpellId, castCount); // the spell the client sent
         return;
     }
 
@@ -568,7 +683,7 @@ void WorldSession::HandleCancelCastOpcode(WorldPacket& recvPacket)
     recvPacket.read_skip<uint8>();                          // counter, increments with every CANCEL packet, don't use for now
     recvPacket >> spellId;
 
-    _player->SpellQueue.clear();
+    _player->CancelSpellCastRequests();
 
     _player->InterruptSpell(CURRENT_MELEE_SPELL);
     if (_player->IsNonMeleeSpellCast(false))
@@ -602,7 +717,7 @@ void WorldSession::HandleCancelAuraOpcode(WorldPacket& recvPacket)
     // non channeled case:
     // don't allow remove non positive spells
     // don't allow cancelling passive auras (some of them are visible)
-    if (!spellInfo->IsPositive() || spellInfo->IsPassive())
+    if (!CanCancelAura(spellInfo))
     {
         return;
     }
@@ -645,6 +760,9 @@ void WorldSession::HandlePetCancelAuraOpcode(WorldPacket& recvPacket)
         pet->SendPetActionFeedback(FEEDBACK_PET_DEAD);
         return;
     }
+
+    if (!CanCancelAura(spellInfo))
+        return;
 
     pet->RemoveOwnedAura(spellId, ObjectGuid::Empty, 0, AURA_REMOVE_BY_CANCEL);
 }
@@ -699,24 +817,25 @@ void WorldSession::HandleTotemDestroyed(WorldPackets::Totem::TotemDestroyed& tot
     if (_player->m_mover != _player)
         return;
 
-    uint8 slotId = totemDestroyed.Slot;
-    slotId += SUMMON_SLOT_TOTEM_FIRE;
-
-    if (slotId >= MAX_TOTEM_SLOT)
+    if (totemDestroyed.Slot >= MAX_TOTEM_SLOT - SUMMON_SLOT_TOTEM_FIRE)
         return;
 
-    if (!_player->m_SummonSlot[slotId])
+    // not only totems: a death knight's ghoul uses these slots too
+    ObjectGuid summonGuid = _player->m_SummonSlot[SUMMON_SLOT_TOTEM_FIRE + totemDestroyed.Slot];
+    if (!summonGuid)
         return;
 
-    Creature* totem = GetPlayer()->GetMap()->GetCreature(_player->m_SummonSlot[slotId]);
-    // Don't unsummon sentry totem
-    if (totem && totem->IsTotem())
-        totem->ToTotem()->UnSummon();
+    Creature* summon = _player->GetMap()->GetCreature(summonGuid);
+    if (summon && summon->IsSummon())
+        summon->ToTempSummon()->UnSummon();
 }
 
 void WorldSession::HandleSelfResOpcode(WorldPacket& /*recvData*/)
 {
     LOG_DEBUG("network", "WORLD: CMSG_SELF_RES");                  // empty opcode
+
+    if (_player->IsAlive() || _player->HasPlayerFlag(PLAYER_FLAGS_GHOST))
+        return;
 
     if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(_player->GetUInt32Value(PLAYER_SELF_RES_SPELL)))
     {
@@ -743,6 +862,14 @@ void WorldSession::HandleSpellClick(WorldPacket& recvData)
 
     /// @todo: Unit::SetCharmedBy: 28782 is not in world but 0 is trying to charm it! -> crash
     if (!unit->IsInWorld())
+        return;
+
+    // The client only clicks a unit with the spellclick flag that doesn't prevent it, within reach and in its phase.
+    // Kept here, not in Unit::HandleSpellClick: core and scripts also board vehicles through that.
+    if (!unit->HasNpcFlag(UNIT_NPC_FLAG_SPELLCLICK) || unit->HasUnitFlag2(UNIT_FLAG2_PREVENT_SPELL_CLICK))
+        return;
+
+    if (!unit->IsWithinDistInMap(_player, INTERACTION_DISTANCE))
         return;
 
     unit->HandleSpellClick(_player);
@@ -857,15 +984,28 @@ void WorldSession::HandleUpdateProjectilePosition(WorldPacket& recvPacket)
     recvPacket >> y;
     recvPacket >> z;
 
+    if (!Acore::IsValidMapCoord(x, y, z))
+        return;
+
     Unit* caster = ObjectAccessor::GetUnit(*_player, casterGuid);
-    if (!caster)
+    if (!caster || (caster != _player->m_mover && caster->GetCharmerOrOwnerOrOwnGUID() != _player->GetGUID()))
         return;
 
     Spell* spell = caster->FindCurrentSpellBySpellId(spellId);
-    if (!spell || !spell->m_targets.HasDst())
+    if (!spell || spell->getState() != SPELL_STATE_DELAYED || !spell->m_targets.HasDst() || !spell->m_targets.HasTraj())
         return;
 
-    Position pos = *spell->m_targets.GetDstPos();
+    if (spell->HasUpdatedProjectilePosition())
+        return;
+
+    Position const& srcPos = spell->m_targets.HasSrc() ? *spell->m_targets.GetSrcPos() : caster->GetPosition();
+    Position const& dstPos = *spell->m_targets.GetDstPos();
+    if (!IsPointOnTrajectory(srcPos, dstPos, spell->m_targets.GetElevation(), x, y, z))
+        return;
+
+    spell->MarkProjectilePositionUpdated();
+
+    Position pos = dstPos;
     pos.Relocate(x, y, z);
     spell->m_targets.ModDst(pos);
 

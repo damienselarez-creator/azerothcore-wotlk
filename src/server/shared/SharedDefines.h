@@ -1611,6 +1611,7 @@ enum GameObjectFlags : uint32
     GO_FLAG_NOT_SELECTABLE  = 0x00000010,                   // not selectable even in GM mode
     GO_FLAG_NODESPAWN       = 0x00000020,                   // never despawn, typically for doors, they just change state
     GO_FLAG_TRIGGERED       = 0x00000040,                   // typically, summoned objects. Triggered by spell or other events
+    GO_FLAG_IMPACT          = 0x00000100,                   // destructible building, each change plays an impact effect
     GO_FLAG_DAMAGED         = 0x00000200,
     GO_FLAG_DESTROYED       = 0x00000400,
 };
@@ -3472,7 +3473,7 @@ enum AiReaction
 {
     AI_REACTION_ALERT    = 0,                               // pre-aggro (used in client packet handler)
     AI_REACTION_FRIENDLY = 1,                               // (NOT used in client packet handler)
-    AI_REACTION_HOSTILE  = 2,                               // sent on every attack, triggers aggro sound (used in client packet handler)
+    AI_REACTION_HOSTILE  = 2,                               // sent at fight start, plays the aggro sound in the client
     AI_REACTION_AFRAID   = 3,                               // seen for polymorph (when AI not in control of self?) (NOT used in client packet handler)
     AI_REACTION_DESTROY  = 4,                               // used on object destroy (NOT used in client packet handler)
 };

@@ -17,6 +17,7 @@
 
 #include "Corpse.h"
 #include "Creature.h"
+#include "DatabaseEnv.h"
 #include "GameObject.h"
 #include "Group.h"
 #include "ItemRecovery.h"
@@ -106,12 +107,13 @@ void WorldSession::HandleAutostoreLootItemOpcode(WorldPacket& recvData)
     sScriptMgr->OnPlayerAfterCreatureLoot(player);
 
     InventoryResult msg;
-    LootItem* lootItem = player->StoreLootItem(lootSlot, loot, msg);
+    CharacterDatabaseTransaction trans = lguid.IsItem() ? CharacterDatabase.BeginTransaction() : nullptr;
+    LootItem* lootItem = player->StoreLootItem(lootSlot, loot, msg, trans);
     if (msg != EQUIP_ERR_OK && lguid.IsItem() && loot->loot_type != LOOT_CORPSE)
     {
         lootItem->is_looted = true;
         loot->NotifyItemRemoved(lootItem->itemIndex);
-        loot->unlootedCount--;
+        loot->LowerUnlootedCount(*lootItem);
 
         player->SendItemRetrievalMail(lootItem->itemid, lootItem->count);
     }
@@ -119,6 +121,12 @@ void WorldSession::HandleAutostoreLootItemOpcode(WorldPacket& recvData)
     // If player is removing the last LootItem, delete the empty container.
     if (loot->isLooted() && lguid.IsItem())
         DoLootRelease(lguid);
+
+    if (trans && trans->GetSize() > 0)
+    {
+        player->SaveInventoryAndGoldToDB(trans);
+        CharacterDatabase.CommitTransaction(trans);
+    }
 }
 
 void WorldSession::HandleLootMoneyOpcode(WorldPacket& /*recvData*/)
@@ -278,10 +286,21 @@ void WorldSession::HandleLootMoneyOpcode(WorldPacket& /*recvData*/)
 
         // Delete the money loot record from the DB
         if (loot->containerGUID)
-            sLootItemStorage->RemoveStoredLootMoney(loot->containerGUID, loot);
+        {
+            CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+            sLootItemStorage->RemoveStoredLootMoney(loot->containerGUID, loot, trans);
 
-        // Delete container if empty
-        if (loot->isLooted() && guid.IsItem())
+            // Delete container if empty
+            if (loot->isLooted() && guid.IsItem())
+                DoLootRelease(guid);
+
+            if (trans->GetSize() > 0)
+            {
+                player->SaveInventoryAndGoldToDB(trans);
+                CharacterDatabase.CommitTransaction(trans);
+            }
+        }
+        else if (loot->isLooted() && guid.IsItem())
             DoLootRelease(guid);
     }
 }
@@ -297,6 +316,16 @@ void WorldSession::HandleLootOpcode(WorldPacket& recvData)
 
     // Check possible cheat
     if (!player->IsAlive() || !guid.IsCreatureOrVehicle())
+        return;
+
+    if (player->HasUnitFlag(UNIT_FLAG_STUNNED))
+    {
+        player->SendLootError(guid, LOOT_ERROR_STUNNED);
+        return;
+    }
+
+    if (player->IsCharmed() || player->HasUnitState(UNIT_STATE_FLEEING | UNIT_STATE_CONFUSED) ||
+        player->m_mover != player || player->Unit::IsFalling())
         return;
 
     if (player->HasPlayerFlag(PLAYER_FLAGS_NO_PLAY_TIME))
@@ -350,6 +379,9 @@ void WorldSession::DoLootRelease(ObjectGuid lguid)
         }
 
         loot = &go->loot;
+
+        if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST)
+            loot->CountItemsForGroup(player->GetGroup(), go);
 
         if (go->GetGoType() == GAMEOBJECT_TYPE_DOOR)
         {
@@ -457,14 +489,22 @@ void WorldSession::DoLootRelease(ObjectGuid lguid)
             return;
 
         loot = &creature->loot;
+        if (loot->loot_type == LOOT_CORPSE)
+            loot->CountItemsForGroup(creature->GetLootRecipientGroup(), creature);
+
         if (loot->isLooted())
         {
-            // skip pickpocketing loot for speed, skinning timer reduction is no-op in fact
-            if (!creature->IsAlive())
-                creature->AllLootRemovedFromCorpse();
+            // skip a corpse that is already finished, or its decay time is shortened again
+            // check the flag too: a corpse looted through an old pickpocket window has loot_type at LOOT_NONE
+            if (loot->loot_type != LOOT_NONE || creature->HasDynamicFlag(UNIT_DYNFLAG_LOOTABLE))
+            {
+                // skip pickpocketing loot for speed, skinning timer reduction is no-op in fact
+                if (!creature->IsAlive())
+                    creature->AllLootRemovedFromCorpse();
 
-            creature->RemoveDynamicFlag(UNIT_DYNFLAG_LOOTABLE);
-            loot->clear();
+                creature->RemoveDynamicFlag(UNIT_DYNFLAG_LOOTABLE);
+                loot->clear();
+            }
         }
         else
         {
@@ -495,7 +535,8 @@ void WorldSession::HandleLootMasterGiveOpcode(WorldPacket& recvData)
 
     recvData >> lootguid >> slotid >> target_playerguid;
 
-    if (!_player->GetGroup() || _player->GetGroup()->GetMasterLooterGuid() != _player->GetGUID() || _player->GetGroup()->GetLootMethod() != MASTER_LOOT)
+    Group* group = _player->GetGroup();
+    if (!group || group->GetMasterLooterGuid() != _player->GetGUID() || group->GetLootMethod() != MASTER_LOOT)
     {
         _player->SendLootError(lootguid, LOOT_ERROR_DIDNT_KILL);
         return;
@@ -524,6 +565,7 @@ void WorldSession::HandleLootMasterGiveOpcode(WorldPacket& recvData)
     }
 
     Loot* loot = nullptr;
+    WorldObject* lootSource = nullptr;
 
     if (GetPlayer()->GetLootGUID().IsCreatureOrVehicle())
     {
@@ -532,6 +574,7 @@ void WorldSession::HandleLootMasterGiveOpcode(WorldPacket& recvData)
             return;
 
         loot = &creature->loot;
+        lootSource = creature;
     }
     else if (GetPlayer()->GetLootGUID().IsGameObject())
     {
@@ -540,23 +583,44 @@ void WorldSession::HandleLootMasterGiveOpcode(WorldPacket& recvData)
             return;
 
         loot = &pGO->loot;
+        lootSource = pGO;
     }
 
     if (!loot)
         return;
 
-    if (slotid >= loot->items.size() + loot->quest_items.size())
+    if (!group->IsMasterLootCandidate(target, lootSource))
     {
-        LOG_DEBUG("loot", "MasterLootItem: Player {} might be using a hack! (slot {}, size {})", GetPlayer()->GetName(), slotid, (unsigned long)loot->items.size());
+        _player->SendLootError(lootguid, LOOT_ERROR_MASTER_OTHER);
         return;
     }
 
-    LootItem& item = slotid >= loot->items.size() ? loot->quest_items[slotid - loot->items.size()] : loot->items[slotid];
+    QuestItem* qitem = nullptr;
+    QuestItem* ffaitem = nullptr;
+    QuestItem* conditem = nullptr;
+    LootItem* item = loot->LootItemInSlot(slotid, _player, &qitem, &ffaitem, &conditem, false);
+    if (!item || item->is_looted || item->freeforall || item->rollWinnerGUID ||
+        (!qitem && !conditem && !item->is_blocked))
+    {
+        _player->SendLootError(lootguid, LOOT_ERROR_MASTER_OTHER);
+        return;
+    }
+
+    uint32 const rollSlot = qitem ? uint32(loot->items.size() + qitem->index) : slotid;
+    for (Roll const* roll : group->GetRolls())
+    {
+        if (roll->isValid() && roll->getTarget() == loot && roll->itemSlot == rollSlot)
+        {
+            _player->SendLootError(lootguid, LOOT_ERROR_MASTER_OTHER);
+            return;
+        }
+    }
 
     ItemPosCountVec dest;
-    InventoryResult msg = target->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, item.itemid, item.count);
-    if (!item.AllowedForPlayer(target, loot->sourceWorldObjectGUID))
+    InventoryResult msg = target->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, item->itemid, item->count);
+    if (!item->AllowedForPlayer(target, loot->sourceWorldObjectGUID))
         msg = EQUIP_ERR_YOU_CAN_NEVER_USE_THAT_ITEM;
+
     if (msg != EQUIP_ERR_OK)
     {
         if (msg == EQUIP_ERR_CANT_CARRY_MORE_OF_THIS)
@@ -570,17 +634,29 @@ void WorldSession::HandleLootMasterGiveOpcode(WorldPacket& recvData)
     }
 
     // list of players allowed to receive this item in trade
-    AllowedLooterSet looters = item.GetAllowedLooters();
+    AllowedLooterSet looters = item->GetAllowedLooters();
 
     // not move item from loot to target inventory
-    Item* newitem = target->StoreNewItem(dest, item.itemid, true, item.randomPropertyId, looters);
-    target->SendNewItem(newitem, uint32(item.count), false, false, true);
-    target->UpdateLootAchievements(&item, loot);
+    Item* newitem = target->StoreNewItem(dest, item->itemid, true, item->randomPropertyId, looters);
+    target->SendNewItem(newitem, uint32(item->count), false, false, true);
+    target->UpdateLootAchievements(item, loot);
 
     // mark as looted
-    item.count = 0;
-    item.is_looted = true;
+    item->count = 0;
+    item->is_looted = true;
 
-    loot->NotifyItemRemoved(slotid);
-    --loot->unlootedCount;
+    if (qitem)
+    {
+        qitem->is_looted = true;
+        loot->NotifyQuestItemRemoved(qitem->index);
+    }
+    else
+    {
+        if (conditem)
+            conditem->is_looted = true;
+
+        loot->NotifyItemRemoved(slotid);
+    }
+
+    loot->LowerUnlootedCount(*item);
 }

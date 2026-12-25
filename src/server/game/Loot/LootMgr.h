@@ -23,6 +23,7 @@
 #include "ObjectGuid.h"
 #include "RefMgr.h"
 #include "SharedDefines.h"
+#include "WorldConfig.h"
 #include <list>
 #include <map>
 #include <unordered_map>
@@ -122,6 +123,7 @@ class Player;
 class LootStore;
 class ConditionMgr;
 class GameObject;
+class Group;
 struct Loot;
 
 struct LootStoreItem
@@ -233,6 +235,7 @@ public:
     [[nodiscard]] bool IsRatesAllowed() const { return m_ratesAllowed; }
 
     friend class LootTemplateCollectItemIdsTest;
+    friend class LootItemStorageTest;
 protected:
     uint32 LoadLootTable();
     void Clear();
@@ -255,7 +258,8 @@ public:
     // Adds an entry to the group (at loading stage)
     void AddEntry(LootStoreItem* item);
     // Rolls for every item in the template and adds the rolled items the the loot
-    void Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId = 0, bool isTopLevel = true) const;
+    void Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player,
+        uint8 groupId = 0, bool isTopLevel = true, bool personal = false) const;
     void CopyConditions(ConditionList conditions);
     bool CopyConditions(LootItem* li, uint32 conditionLootId = 0) const;
 
@@ -324,6 +328,32 @@ struct LootView;
 ByteBuffer& operator<<(ByteBuffer& b, LootItem const& li);
 ByteBuffer& operator<<(ByteBuffer& b, LootView const& lv);
 
+// Scales a rolled stack count by a profession drop-amount rate.
+// A fractional result is resolved by draw, a value in [0, 1): the fraction is the chance of rounding
+// up, so the long-run average is rolled * rate rather than whatever rounding to nearest would give.
+// Never returns 0 for an item that already passed its drop roll: a rate below 1 thins stacks, it
+// does not delete drops, so a stack of one stays at one.
+uint32 CalculateDropAmount(uint32 rolled, float rate, double draw);
+
+// Returns the rate a single loot row may be scaled by. Rows flagged as quest drops keep their
+// fixed count - note this is the row's quest flag, not the item's Quest class - and an
+// item limited by ItemTemplate::MaxCount is never duplicated: the copies past the limit can never
+// be taken, so unlootedCount never reaches 0, Loot::isLooted() stays false and the corpse or node
+// that owns the loot never clears.
+float ScalableDropRate(bool needsQuest, int32 itemMaxCount, float rate);
+
+// Maps a loot source to the Rate.<Profession>.DropAmount config it is scaled by, or
+// MAX_NUM_SERVER_CONFIGS when the source is not a profession one and must not be scaled.
+//
+// Two discriminators, because two stores each serve more than one profession:
+//  - lockSkillType is the gathering LockType of a gameobject (GameObject::GetGatheringLockType),
+//    telling ore veins, herbs and fishing pools apart within gameobject_loot_template;
+//  - corpseLootSkill is the SkillType that opens a creature corpse
+//    (CreatureTemplate::GetRequiredLootSkill), telling skinning from the corpses that are mined or
+//    herbed instead, since all of them read skinning_loot_template.
+// Either is 0 when the loot has no source of that kind.
+ServerConfigs RateForLootSource(LootStore const& store, uint32 lockSkillType, uint32 corpseLootSkill);
+
 struct Loot
 {
     friend ByteBuffer& operator<<(ByteBuffer& b, LootView const& lv);
@@ -339,11 +369,16 @@ struct Loot
     ObjectGuid roundRobinPlayer;        // GUID of the player having the Round-Robin ownership for the loot. If 0, round robin owner has released.
     ObjectGuid lootOwnerGUID;
     LootType loot_type{LOOT_NONE};      // required for achievement system
+    bool FinishedByRoll{false};         // a roll settled the last item on a corpse, Creature::Update finishes it
 
     // GUID of container that holds this loot (item_instance.entry), set for items that can be looted
     ObjectGuid containerGUID;
     ObjectGuid sourceWorldObjectGUID;
     GameObject* sourceGameObject{nullptr};
+
+    // Rate.<Profession>.DropAmount resolved once per FillLoot, applied to every stack count in
+    // AddItem. 1.0f for loot that is not profession loot.
+    float professionDropRate{1.0f};
 
     Loot(uint32 _gold = 0) : gold(_gold) { }
     ~Loot() { clear(); }
@@ -377,6 +412,8 @@ struct Loot
         roundRobinPlayer.Clear();
         i_LootValidatorRefMgr.clearReferences();
         loot_type = LOOT_NONE;
+        FinishedByRoll = false;
+        professionDropRate = 1.0f;
     }
 
     [[nodiscard]] bool empty() const { return items.empty() && gold == 0; }
@@ -394,16 +431,42 @@ struct Loot
     // Inserts the item into the loot (called by LootTemplate processors)
     void AddItem(LootStoreItem const& item);
 
-    LootItem* LootItemInSlot(uint32 lootslot, Player* player, QuestItem** qitem = nullptr, QuestItem** ffaitem = nullptr, QuestItem** conditem = nullptr);
+    // Lowers unlootedCount for a taken item, unless it was never counted because nobody online could loot it
+    // when the loot was generated
+    void LowerUnlootedCount(LootItem const& item);
+
+    // Counts the items left that nobody online could loot when the loot was generated, but that a group member
+    // near lootSource can get now or is still rolling for. Call it before isLooted() clears the loot.
+    void CountItemsForGroup(Group const* group, WorldObject const* lootSource);
+
+    // Takes back the count of a quest or conditional item that a roll left behind and that no player has listed,
+    // unless masterLooter (null without Master Loot) can still take it
+    void UncountUnlistedItem(uint32 slot, Player const* masterLooter);
+
+    // Whether a player still has the loot window of sourceWorldObjectGUID open
+    [[nodiscard]] bool HasOpenWindow() const;
+
+    LootItem* LootItemInSlot(uint32 lootslot, Player* player, QuestItem** qitem = nullptr,
+                             QuestItem** ffaitem = nullptr, QuestItem** conditem = nullptr,
+                             bool checkAllowed = true);
     uint32 GetMaxSlotInLootFor(Player* player) const;
+    // Slot of an item in the player's loot window. Items come first (slot is their index), then the quest items the
+    // player has listed. Quest items not listed for the player (slot is items.size() + index) get the free slots after
+    // them, so no two items share a slot.
+    [[nodiscard]] uint32 GetSlotFor(uint32 slot, ObjectGuid playerGuid) const;
+    // A group roll for the item is running (slot is Roll::itemSlot)
+    [[nodiscard]] bool IsRolledFor(uint32 slot) const;
     [[nodiscard]] bool hasItemForAll() const;
     bool hasItemFor(Player* player) const;
     [[nodiscard]] bool hasOverThresholdItem() const;
-    void FillNotNormalLootFor(Player* player);
+    // lootSource is the looted creature or gameobject when the loot follows group rules, nullptr for personal loot.
+    // Under Master Loot, the master looter's list keeps a quest item they cannot loot only if a master-loot candidate
+    // of lootSource can loot it.
+    void FillNotNormalLootFor(Player* player, WorldObject const* lootSource = nullptr);
 
 private:
     QuestItemList* FillFFALoot(Player* player);
-    QuestItemList* FillQuestLoot(Player* player);
+    QuestItemList* FillQuestLoot(Player* player, WorldObject const* lootSource);
     QuestItemList* FillNonQuestNonFFAConditionalLoot(Player* player);
 
     typedef GuidSet PlayersLootingSet;
